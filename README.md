@@ -1,6 +1,6 @@
 # CFDI Express Skills
 
-AI agent skill for integrating the [CFDI Express API](https://cfdi.express/docs/api) — a REST API for Mexican CFDI 4.0 (PUE/PPD/global invoices in MXN or foreign currency, credit notes, REP payment complements, nómina, retenciones for digital platforms, cancellations and signed webhooks) with Stripe-style conventions.
+AI agent skill for integrating the [CFDI Express API](https://cfdi.express/docs/api) — a REST API for Mexican CFDI 4.0 (PUE/PPD/global invoices in MXN or foreign currency, donatarias, credit notes, REP payment complements, nómina, retenciones for digital platforms, cancellations and signed webhooks) with Stripe-style conventions.
 
 Install it and your AI assistant gets the full context to implement the API in your system: auth, idempotency, error handling, the endpoint map and pointers to the live docs.
 
@@ -30,7 +30,7 @@ Everything an integrator needs:
 - The 4-step integration flow (issuer → CSD → stamp → deliver XML/PDF)
 - Previews: validate and render any invoice, credit note, REP or nómina as a watermarked PDF before stamping it
 - Full v1 endpoint map for invoices, credit notes, REPs, nómina, retenciones, issuers, SAT catalogs, webhooks and billing
-- Invoice options that trip integrators up: global vs nominativa `XAXX010101000`, foreign receptor, serie/folio, back-dated `fecha`, pedimentos, cuentas prediales, 6-decimal conceptos
+- Invoice options that trip integrators up: global vs nominativa `XAXX010101000`, foreign receptor, serie/folio, back-dated `fecha`, pedimentos, cuentas prediales, 6-decimal conceptos, Complemento Donatarias
 - Webhook signature verification and delivery semantics
 - Links to the authoritative sources so agents fetch exact schemas instead of guessing:
   - OpenAPI spec: https://api.cfdi.express/openapi.json
