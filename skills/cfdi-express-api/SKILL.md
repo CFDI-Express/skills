@@ -3,7 +3,7 @@ name: cfdi-express-api
 description: >-
   Integrate the CFDI Express REST API to issue Mexican CFDI 4.0 documents from
   any system: PUE/PPD/global invoices in MXN or foreign currency (USD, EUR, …
-  with TipoCambio), credit notes, payment complements (REP / Pagos 2.0), payroll receipts (nómina / Nómina 1.2), CFDI de Retenciones 2.0
+  with TipoCambio), donation receipts (Complemento Donatarias), credit notes, payment complements (REP / Pagos 2.0), payroll receipts (nómina / Nómina 1.2), CFDI de Retenciones 2.0
   for digital platforms (plataformas tecnológicas), cancellations with SAT
   acknowledgment, issuer (RFC/CSD) management, SAT catalogs, prepaid balance
   and signed webhooks. Stripe-style conventions. Use when the user needs to
@@ -171,6 +171,45 @@ All on `POST /v1/invoices`; most also on `POST /v1/credit_notes`:
 - **Foreign currency** (since v1.49.0): `currency` (c_Moneda, default `MXN`)
   + `exchangeRate` (TipoCambio: MXN per 1 unit, ≤ 6 decimals). See below.
 - `logoUrl`: per-document PDF logo overriding the issuer's.
+- **Donatarias autorizadas** (since v1.64.0): optional `donatarias
+  { noAutorizacion, fechaAutorizacion, leyenda? }` on `POST /v1/invoices`,
+  its previews and the MCP `create_invoice` / `preview_invoice` stamps the
+  Complemento Donatarias 1.1 (`donat:Donatarias`) for a deductible donation
+  receipt.
+  - `noAutorizacion`: the SAT oficio de autorización number, exactly as on
+    the oficio (no `|`, ≤ 100). `fechaAutorizacion`: that oficio's (or its
+    renewal's) date, `YYYY-MM-DD`. **Ask the user for both — never invent
+    them.**
+  - `leyenda` (optional, no `|`, ≤ 2000, not blank): omitted ⇒ the official
+    SAT leyenda ("Este comprobante ampara un donativo, …"). The resource and
+    previews return `donatarias` with the resolved leyenda; the PDF shows a
+    Donatarias block.
+  - Hard rules (else `400 validation_error` before stamping, no timbre
+    spent): `metodoPago` `PUE`; every item `taxable: false` (ObjetoImp 01;
+    no `ivaExempt`/`ivaRate`/`iepsRate`) and no `shipping`; `usoCfdi` `D04`
+    for a persona física (13-char RFC), `G03` for a persona moral (12),
+    `S01` for a global invoice or a generic RFC.
+  - Recommended by the [SAT 2026 guide](https://www.sat.gob.mx/minisitio/DonatariasAutorizadas/documentos/CFDI_Donatarias2026.pdf),
+    not validated: cash donation → `productCode` `84101600`, `unitCode` `M4`,
+    quantity 1, description = the donation's purpose; global cash donations →
+    `01010101` / `ACT`; in-kind donation → `formaPago` `12` with each good's
+    own keys.
+  - Income invoices only: since v1.64.1 `POST /v1/credit_notes` (and its
+    previews / MCP tools) rejects `donatarias` with `400 validation_error`.
+  - Cuotas de recuperación don't take the complemento: invoice them as a
+    normal CFDI (IVA exento), without `donatarias`.
+
+  ```json
+  {
+    "merchantId": "mer_...",
+    "metodoPago": "PUE",
+    "formaPago": "03",
+    "usoCfdi": "D04",
+    "receiver": { "rfc": "GADP801005Q25", "name": "PERLA GARNICA DUARTE", "zip": "23300", "regimenFiscal": "605" },
+    "items": [{ "productCode": "84101600", "unitCode": "M4", "unit": "Valor monetario", "description": "Donativo para el cuidado del medio ambiente", "quantity": 1, "unitPrice": 6000, "taxable": false }],
+    "donatarias": { "noAutorizacion": "600-01-06-00-00-2023-1234", "fechaAutorizacion": "2023-09-15" }
+  }
+  ```
 
 Credit notes (`POST /v1/credit_notes`) relate to the original via
 `relatedInvoiceId` (stamped here; receiver copied) or `relatedUuid` +
