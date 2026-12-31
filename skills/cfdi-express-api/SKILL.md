@@ -3,7 +3,7 @@ name: cfdi-express-api
 description: >-
   Integrate the CFDI Express REST API to issue Mexican CFDI 4.0 documents from
   any system: PUE/PPD/global invoices in MXN or foreign currency (USD, EUR, …
-  with TipoCambio), donation receipts (Complemento Donatarias), credit notes, payment complements (REP / Pagos 2.0), payroll receipts (nómina / Nómina 1.2), CFDI de Retenciones 2.0
+  with TipoCambio), donation receipts (Complemento Donatarias), credit notes, egresos for public-entity aid payouts (dispersión de apoyos), payment complements (REP / Pagos 2.0), payroll receipts (nómina / Nómina 1.2), CFDI de Retenciones 2.0
   for digital platforms (plataformas tecnológicas), cancellations with SAT
   acknowledgment, issuer (RFC/CSD) management, SAT catalogs, prepaid balance
   and signed webhooks. Stripe-style conventions. Use when the user needs to
@@ -70,7 +70,9 @@ curl https://api.cfdi.express/v1/balance \
   `merchant_archived`, `csd_missing`, `cancel_reps_first`),
   `unauthorized` (401), `forbidden` (403), `not_found` (404),
   `insufficient_credits` / `monthly_limit_reached` (402),
-  `request_in_flight` (409), `idempotency_key_reuse` / `sat_rejected` (422),
+  `request_in_flight` (409), `conflict` (409; with `subcode`
+  `credit_note_in_flight` or `payment_in_flight`, wait a few seconds and
+  retry), `idempotency_key_reuse` / `sat_rejected` (422),
   `rate_limited` (429, honor `Retry-After`),
   `pac_unavailable` / `billing_unavailable` / `pdf_unavailable` (503, safe to
   retry with the same key), `internal_error` (500).
@@ -214,7 +216,91 @@ All on `POST /v1/invoices`; most also on `POST /v1/credit_notes`:
 Credit notes (`POST /v1/credit_notes`) relate to the original via
 `relatedInvoiceId` (stamped here; receiver copied) or `relatedUuid` +
 `receiver` (stamped elsewhere). They are invoice resources with
-`kind: "credit_note"`.
+`kind: "credit_note"`. The one case without a related CFDI is a public
+entity's aid payout (see below). Full reference:
+https://cfdi.express/docs/api/crear-nota-de-credito
+
+### Credit notes and the balance of a PPD invoice
+
+Since v1.76.1 a stamped credit note with `tipoRelacion` `01` or `03` reduces
+the `saldoPendiente` of its PPD invoice, whether the invoice was stamped here
+or imported (also with `previousPayments`):
+
+`saldoPendiente` = total − credit notes `01`/`03` in force − REPs in force,
+never below 0 and whatever the order they were stamped in.
+
+- A credit note is **not a parcialidad**: it doesn't move `numParcialidad`.
+  The next REP carries the already reduced `ImpSaldoAnt`.
+- Cancelling the credit note or the REP restores the balance. The part of a
+  note that didn't fit is used if there is balance again: invoice 1,160, REP
+  1,000, credit note 232 → balance 0; cancel the REP → balance 928.
+- `07` (anticipos) never reduces it, and a credit note whose related invoice
+  isn't in the account touches no balance.
+- A credit note stamped here by `relatedUuid` before its invoice was imported
+  is always deducted at import, even if you declare
+  `previousPayments.saldoInsoluto`.
+- While a REP of that invoice is still `stamping`, a `01`/`03` credit note (or
+  its preview) gets `409 conflict` with `subcode: "payment_in_flight"`.
+  Nothing is charged; retry once the REP is stamped or failed. The same
+  `Idempotency-Key` works.
+
+### Egreso without a related CFDI: public-entity aid payouts
+
+Since v1.77.0 `purpose: "public_disbursement"` on `POST /v1/credit_notes`,
+its previews (`/preview`, `/preview/pdf`) and the MCP `create_credit_note` /
+`preview_credit_note` stamps a CFDI de Egreso (TipoDeComprobante E) with no
+`CfdiRelacionados`, one per aid paid out (dispersión de recursos; SAT guide
+for public entities, apéndice 5). **Only for a public entity paying out aid —
+never to get around a missing related invoice on a normal credit note.**
+
+```json
+POST /v1/credit_notes
+{
+  "merchantId": "mer_...",
+  "purpose": "public_disbursement",
+  "serie": "AP",
+  "folio": "1",
+  "formaPago": "03",
+  "usoCfdi": "S01",
+  "currency": "MXN",
+  "receiver": { "rfc": "XAXX010101000", "name": "BENEFICIARIO DE PRUEBA UNO", "zip": "62661", "regimenFiscal": "616" },
+  "items": [{ "productCode": "93161700", "quantity": 1, "unitCode": "C62", "unit": "ACT", "noIdentificacion": "APOYO-0001", "description": "Apoyo social conforme al articulo 8 del reglamento municipal de ejemplo", "unitPrice": 1500, "taxable": false }]
+}
+```
+
+The example assumes the SAT test issuer `IIA040805DZ4` registered with
+régimen `603` and ZIP `62661`; `receiver.zip` must be **your** issuer's ZIP.
+
+- **Issuer**: persona moral (12-character RFC) with `regimenFiscal` `603`,
+  else `400` with `subcode: "disbursement_issuer_not_allowed"`.
+- **No relation**: sending `relatedInvoiceId`, `relatedUuid` or
+  `tipoRelacion` is `400` `disbursement_relation_not_allowed`.
+- **`receiver` is required**: the beneficiary, with their real RFC, régimen
+  and ZIP. Without an RFC: `XAXX010101000`, the beneficiary's name,
+  `regimenFiscal` `616` and zip = the issuer's (CFDI40149). Bad receiver data
+  is still `invalid_receiver`.
+- `usoCfdi` `S01` and `currency` `MXN` (or omit both); `formaPago` = how the
+  money was handed over (`02` cheque nominativo, `03` transferencia, …),
+  never `99` or `30`. MetodoPago is always PUE.
+- **Exactly one item**: `productCode` `93161700`, `quantity` `1`, `unitCode`
+  `C62`, `unit` `ACT`, `noIdentificacion` (your id of the aid, required),
+  `taxable: false` and no tax fields (`ivaRate`, `ivaExempt`, `iepsRate`,
+  retentions). `description` states the aid and its legal basis; the API
+  doesn't check that text. **Ask the user for the legal basis — never invent
+  it.**
+- Any other mismatch is `400` `disbursement_invalid_field`, with every wrong
+  field in `errors[]`. Nothing is filled in or corrected for you, and these
+  errors come before any balance or folio is reserved.
+- The response is still `kind: "credit_note"`, with
+  `purpose: "public_disbursement"` and `tipoRelacion`, `relatedUuid` and
+  `relatedInvoiceId` `null`. It never changes any invoice's balance. The PDF
+  is titled "Comprobante de egreso".
+- If the issuer stops being `603` between the request and the stamp, the
+  document ends in `stamp_failed` with `failure.code`
+  `disbursement_issuer_not_allowed` and the charge is refunded.
+- To correct one, cancel it with motivo `02` and stamp a new one.
+
+Without `purpose`, credit notes work as before.
 
 ## Foreign currency (USD, EUR, …)
 
@@ -275,6 +361,16 @@ payment date. `numParcialidad`, `saldoAnterior` and
 `saldoInsoluto` are computed server-side; overpaying returns `400` with
 `subcode: "overpay"`. A PPD invoice with live REPs can't be cancelled until
 its REPs are (`cancel_reps_first`); cancelling a REP restores the balance.
+
+Since v1.76.1 credit notes `01`/`03` also reduce the invoice's
+`saldoPendiente` (see "Credit notes and the balance of a PPD invoice"), so
+read it from `GET /v1/invoices/{id}` before computing `monto`: a REP above the
+reduced balance is rejected with `overpay` before stamping, and once the
+balance is 0 any REP is a `400 validation_error` without `subcode`. While a
+`01`/`03` credit note of the invoice is still `stamping`, both REP endpoints
+and the REP previews return `409 conflict` with
+`subcode: "credit_note_in_flight"`. Nothing is charged; retry with the same
+`Idempotency-Key` once the note is stamped or failed.
 
 **One payment settling several invoices** → one REP, not one per invoice:
 `POST /v1/payments` stamps a single CFDI with one DoctoRelacionado per invoice.
