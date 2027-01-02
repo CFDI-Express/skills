@@ -5,7 +5,7 @@ description: >-
   any system: PUE/PPD/global invoices in MXN or foreign currency (USD, EUR, …
   with TipoCambio), donation receipts (Complemento Donatarias), credit notes, egresos for public-entity aid payouts (dispersión de apoyos), payment complements (REP / Pagos 2.0), payroll receipts (nómina / Nómina 1.2), CFDI de Retenciones 2.0
   for digital platforms (plataformas tecnológicas), cancellations with SAT
-  acknowledgment, issuer (RFC/CSD) management, SAT catalogs, prepaid balance
+  acknowledgment, issuer (RFC/CSD) and branch (sucursal) management, SAT catalogs, prepaid balance
   and signed webhooks. Stripe-style conventions. Use when the user needs to
   stamp, list, fetch or cancel CFDIs (including recibos de nómina and
   constancias de retenciones), register issuers or upload CSD certificates,
@@ -94,6 +94,9 @@ curl https://api.cfdi.express/v1/balance \
 4. Deliver XML/PDF via signed URLs from `GET /v1/invoices/{id}`, or receive
    them in an `invoice.stamped` webhook
 
+One RFC that issues from several stores or offices is still **one** issuer:
+add a branch per place instead of registering the RFC again (see "Branches").
+
 ## Previews — show the document before stamping it
 
 Since v1.53.0 (invoices) and v1.54.0 (credit notes, REPs, nómina) every
@@ -127,7 +130,12 @@ your app before you spend a timbre.
   SAT can still reject at stamping (`sat_rejected`).
 - `folio` is **projected** (`folioIsProjected: true`) unless you send your own
   `folio`: other documents stamped first move it. REP folios are always
-  assigned at stamping. `fecha` is the preview time unless the body sets one.
+  assigned at stamping.
+- `fecha` comes back in the local time of the lugar de expedición: the body's
+  `fecha` converted from Mexico City time (invoices, credit notes and, since
+  v1.79.0, nómina), or the preview time minus 5 minutes. REPs take no `fecha`.
+- Invoice, credit note and REP previews take `branch` and return `branchId`,
+  `lugarExpedicion` and `noCertificado`, like the stamped document.
 - REP previews use the `POST /v1/payments` body; a single invoice is one
   `documents` entry.
 - Retenciones have no preview yet.
@@ -153,12 +161,14 @@ All on `POST /v1/invoices`; most also on `POST /v1/credit_notes`:
   `PUBLICO EN GENERAL`, `usoCfdi` `S01`, `regimenFiscal` `616`, zip = the
   issuer's, plus `informacionGlobal`. `XAXX010101000` with the customer's own
   name is a nominativa invoice and takes no `informacionGlobal`.
+- `branch` (since v1.78.0): the branch that issues it. With `branch`, "the
+  issuer's zip" for a generic RFC means that branch's `zip`. See "Branches".
 - **Foreign receptor**: `XEXX010101000` with `receiver.residenciaFiscal`
   (c_Pais, never `MEX`) and `receiver.numRegIdTrib`; `S01`, `616`, issuer zip.
 - `serie` / `folio`: per-document serie (1–25 chars, no `|`) and your own
   folio; the internal folio sequence is shared across series.
 - `fecha`: back-date up to 70 hours, Mexico City local time
-  `YYYY-MM-DDTHH:mm:ss`.
+  `YYYY-MM-DDTHH:mm:ss`. Nómina takes it too (see "Payroll").
 - `items[].pedimentos` (InformacionAduanera) and `items[].cuentasPrediales`
   (CuentaPredial, for leases).
 - `lineDecimals: 6` (default `2`, since v1.44.0): concepto `ValorUnitario`,
@@ -269,7 +279,8 @@ POST /v1/credit_notes
 ```
 
 The example assumes the SAT test issuer `IIA040805DZ4` registered with
-régimen `603` and ZIP `62661`; `receiver.zip` must be **your** issuer's ZIP.
+régimen `603` and ZIP `62661`; `receiver.zip` must be **your** issuer's ZIP
+(the branch's, if you send `branch`).
 
 - **Issuer**: persona moral (12-character RFC) with `regimenFiscal` `603`,
   else `400` with `subcode: "disbursement_issuer_not_allowed"`.
@@ -301,6 +312,133 @@ régimen `603` and ZIP `62661`; `receiver.zip` must be **your** issuer's ZIP.
 - To correct one, cancel it with motivo `02` and stamp a new one.
 
 Without `purpose`, credit notes work as before.
+
+## Branches (sucursales): one RFC, several places of issue
+
+Since v1.78.0 an issuer can have several branches, each with its own CP
+(stamped as `LugarExpedicion`), an optional serie and an optional CSD. It is
+for restaurants, franchises and chains that invoice from many locations under
+a single RFC: each CFDI carries the CP of the store that issued it, without
+registering the RFC more than once. No cost, no limit, no special plan.
+
+**Optional**: every issuer has a default branch (the first one is named
+"Principal"), used whenever a request has no `branch`. An issuer that doesn't
+use branches stamps exactly as before. The issuer resource returns its id in
+`defaultBranchId`.
+
+Create a branch, then send its id as `branch`:
+
+```json
+POST /v1/merchants/{id}/branches
+{ "name": "Tijuana Centro", "zip": "22000", "serie": "TIJ" }
+```
+
+```json
+{
+  "id": "br_tijuana",
+  "object": "branch",
+  "livemode": false,
+  "merchantId": "mer_...",
+  "name": "Tijuana Centro",
+  "zip": "22000",
+  "serie": "TIJ",
+  "isDefault": false,
+  "csd": null,
+  "usesIssuerCsd": true,
+  "createdAt": "2027-01-04T17:30:00.000Z"
+}
+```
+
+```json
+POST /v1/invoices
+{
+  "merchantId": "mer_...",
+  "branch": "br_tijuana",
+  "metodoPago": "PUE",
+  "formaPago": "03",
+  "usoCfdi": "G03",
+  "receiver": { "rfc": "URE180429TM6", "name": "UNIVERSIDAD ROBOTICA ESPAÑOLA", "zip": "86991", "regimenFiscal": "601" },
+  "items": [{ "productCode": "90101501", "unitCode": "E48", "description": "Consumo de alimentos", "quantity": 1, "unitPrice": 1000, "ivaRate": 0.16 }]
+}
+```
+
+The invoice (excerpt; ids and certificate number are made up):
+
+```json
+{
+  "id": "inv_A",
+  "object": "invoice",
+  "status": "stamped",
+  "serie": "TIJ",
+  "folio": 128,
+  "fecha": "2027-01-04T09:40:00",
+  "total": 1160,
+  "merchantId": "mer_...",
+  "branchId": "br_tijuana",
+  "lugarExpedicion": "22000",
+  "noCertificado": "30001000000500000000"
+}
+```
+
+Which branch issues each document:
+
+| Document | `branch` | Without it |
+|---|---|---|
+| `POST /v1/invoices` (also global) and previews | optional | the default branch |
+| `POST /v1/credit_notes` and previews | optional | the related invoice's branch |
+| `POST /v1/invoices/{id}/payments`, `POST /v1/payments` and previews | optional | the invoice's branch; with several invoices, the first one's |
+| `POST /v1/receivers/validate` | optional | the default branch |
+| Nómina, retenciones | not accepted (ignored if sent) | always the default branch |
+
+A credit note or REP falls back to the default branch when that invoice was
+imported, isn't in the account, or its branch was deleted.
+
+- **Comes from the branch**: `LugarExpedicion`, the time zone `Fecha` is
+  written in, the CSD, the serie of invoices and globals, and the receiver CP
+  that generic RFCs must carry. When the API copies a generic receiver from
+  the related invoice (credit notes, REPs) it sets that CP itself.
+- **Serie and folio**: a document's own `serie` wins, then the branch's, then
+  the issuer's. The internal folio is **one sequence per issuer**, so a
+  branch's folios aren't consecutive; send your own `folio` if you need that.
+  Credit notes and REPs keep `NC` and `CP`.
+- **Responses**: documents and previews return `branchId`, `lugarExpedicion`
+  and `noCertificado` (`null` on imported documents and on those from before
+  v1.78.0).
+- **Default branch**: it mirrors the issuer. Its `zip` and CSD are the
+  issuer's, whichever endpoint changes them, and `/v1/merchants/{id}/csd`
+  works as always. `PATCH …/branches/{branchId}` with `{ "isDefault": true }`
+  moves the default, and with it what nómina, retenciones and every request
+  without `branch` stamp: confirm with the user first.
+- Changing a branch never alters documents already accepted. `DELETE` is a
+  soft delete: its documents stay, its own CSD is removed.
+
+CSD rules (`/v1/merchants/{id}/branches/{branchId}/csd`; same body,
+validations and errors as `/v1/merchants/{id}/csd`):
+
+- A branch without its own CSD stamps with the issuer's (`usesIssuerCsd:
+  true`). Nothing to upload.
+- The issuer needs its CSD before another branch can upload one (else
+  `csd_missing`), because cancellations are always signed with the issuer's.
+- Only the default branch's CSD is registered with the PAC. With another
+  branch's own CSD, CFDI Express seals the CFDI and the PAC only certifies it,
+  so that CSD returns `registeredWithPac: false`. That is expected.
+
+| `subcode` | HTTP | When |
+|---|---|---|
+| `branch_not_found` | 404 | It doesn't exist, was deleted or belongs to another issuer |
+| `branch_zip_invalid` | 400 | The CP isn't in the SAT's c_CodigoPostal |
+| `branch_csd_missing` | 400 | Neither the branch nor the issuer has a CSD |
+| `csd_missing` | 400 | The default branch has no CSD, or you uploaded another branch's before the issuer's |
+| `csd_expired` | 400 | The CSD has expired, including when making default a branch whose own CSD expired |
+| `branch_is_default` | 400 | Deleting the default branch; make another one the default first |
+| `documents_in_flight` | 400 | Deleting a branch, or its CSD, while it has documents `stamping` |
+
+If a branch's stored CSD can't be used to seal, the document ends in
+`stamp_failed` with `failure.code` `branch_csd_unusable` and the timbre is
+refunded; upload that CSD again. A `409 conflict` on `PATCH` means another
+request changed the default: read the branches again and retry.
+
+Guides: https://cfdi.express/docs/api
 
 ## Foreign currency (USD, EUR, …)
 
@@ -404,6 +542,75 @@ and the API derives every SAT total; claves come from
 `GET /v1/catalogs/nomina/{catalog}`. Never invent registro patronal, NSS or
 ISR amounts.
 
+### `fecha`: payroll paid one day, stamped the next
+
+Since v1.79.0 `POST /v1/nominas`, `/v1/nominas/preview` and
+`/v1/nominas/preview/pdf` take an optional `fecha`, the emission date of the
+CFDI, with the same rules as `POST /v1/invoices`. It is for payroll paid one
+day and stamped the next: paid on December 31 and stamped on January 1, the
+receipt can still be issued on December 31, which is the date accountants
+search by in the SAT portal.
+
+| Field | What it is | Where it goes |
+|---|---|---|
+| `fecha` (`YYYY-MM-DDTHH:mm:ss`, optional) | When the CFDI is issued | `Comprobante.Fecha` |
+| `fechaPago` (`YYYY-MM-DD`, required) | The day the employee was paid | `FechaPago`, inside the complemento Nómina |
+
+Neither one changes the other. Don't infer one from the other; ask the user.
+
+```json
+POST /v1/nominas
+{
+  "merchantId": "mer_...",
+  "fecha": "2026-12-31T18:00:00",
+  "fechaPago": "2026-12-31",
+  "fechaInicialPago": "2026-12-16",
+  "fechaFinalPago": "2026-12-31",
+  "numDiasPagados": 15,
+  "registroPatronal": "B5510768108",
+  "employee": {
+    "rfc": "XOJI740919U48", "name": "INGRID XODAR JIMENEZ", "zip": "76028", "curp": "XEXX010101HNEXXXA4",
+    "numSeguridadSocial": "12345678901", "fechaInicioRelLaboral": "2015-01-01", "tipoContrato": "01",
+    "tipoJornada": "01", "tipoRegimen": "02", "numEmpleado": "120", "riesgoPuesto": "1",
+    "periodicidadPago": "04", "salarioDiarioIntegrado": 146.47, "claveEntFed": "JAL"
+  },
+  "percepciones": [{ "tipoPercepcion": "001", "clave": "00500", "concepto": "Sueldos", "importeGravado": 2808.8, "importeExento": 2191.2 }],
+  "deducciones": [{ "tipoDeduccion": "002", "clave": "00302", "concepto": "ISR", "importe": 100 }],
+  "otrosPagos": [{ "tipoOtroPago": "002", "clave": "00402", "concepto": "Subsidio para el empleo", "importe": 0, "subsidioAlEmpleo": { "subsidioCausado": 0 } }]
+}
+```
+
+Stamped on January 1 (excerpt; the employee and employer data are for testing
+only):
+
+```json
+{
+  "id": "nom_A",
+  "object": "nomina",
+  "status": "stamped",
+  "fecha": "2026-12-31T18:00:00",
+  "fechaPago": "2026-12-31",
+  "total": 4900,
+  "stampedAt": "2027-01-01T16:05:12.000Z"
+}
+```
+
+- **Range**: Mexico City time, up to 70 hours back, never in the future, and
+  within the validity of the CSD. Otherwise `400 validation_error` with
+  `subcode: "fecha_out_of_range"`, nothing stamped or charged.
+- **On the CFDI**: the same instant in the local time of the default branch's
+  CP, the only one that issues nómina (12:00:00 in Mexico City is 11:00:00 in
+  Sonora).
+- **Omitted**: the moment of stamping minus 5 minutes. A `fecha` within the
+  last 5 minutes is also adjusted to that.
+- **Responses**: create, `GET`, list, previews and the `nomina.*` webhooks
+  return `fecha` as written on the CFDI. While `status` is `stamping` it may
+  still be the one you requested, in Mexico City time, or `null`.
+- **Retries**: `fecha` is checked before the `Idempotency-Key`. Replaying the
+  same key and body once `fecha` is more than 70 hours old returns `400
+  fecha_out_of_range` instead of the original response; it doesn't stamp or
+  charge again. Use `GET /v1/nominas` to look the receipt up.
+
 ## Retenciones (digital platforms)
 
 `POST /v1/retenciones` stamps a CFDI de Retenciones 2.0 with the complemento
@@ -421,6 +628,9 @@ catalog at `GET /v1/webhook_event_types`). Events:
 `{invoice,payment,nomina,retencion}.{stamped,stamp_failed,cancelled}` — credit
 notes arrive as `invoice.*`. `data.object` is the same resource the `GET`
 endpoint returns, with file URLs presigned per delivery attempt.
+`csd.expiring` and `csd.expired` warn about a CSD's expiry. Each notice covers
+one certificate, and `data.object.branches` lists the branches (`id`, `name`)
+it belongs to.
 
 - Verify `CFDI-Signature: t=<unix>,v1=<hex>[,v1=<hex>]`:
   `hex(HMAC_SHA256(secret, "{t}.{raw body}"))` over the raw request bytes
@@ -444,6 +654,8 @@ endpoint returns, with file URLs presigned per delivery attempt.
 | Nómina (payroll) | `POST /v1/nominas` · `GET /v1/nominas` (filters `employeeRfc`, `fechaPagoFrom/To`) · `GET /v1/nominas/{id}` · `POST /v1/nominas/{id}/cancel` |
 | Retenciones | `POST /v1/retenciones` · `GET /v1/retenciones` (filters `receiverRfc`, `ejercicio`, `mes`) · `GET /v1/retenciones/{id}` · `POST /v1/retenciones/{id}/cancel` |
 | Issuers | `GET/POST /v1/merchants` · `GET/PATCH/DELETE /v1/merchants/{id}` · `POST /v1/merchants/{id}/archive` · `POST /v1/merchants/{id}/unarchive` · `POST/PUT/GET/DELETE /v1/merchants/{id}/csd` · `PUT/DELETE /v1/merchants/{id}/logo` |
+| Branches (sucursales) | `GET/POST /v1/merchants/{id}/branches` · `GET/PATCH/DELETE /v1/merchants/{id}/branches/{branchId}` · `POST/PUT/GET/DELETE /v1/merchants/{id}/branches/{branchId}/csd` |
+| Receivers | `POST /v1/receivers/validate` (checks a customer's fiscal data; no stamp, no charge) |
 | SAT catalogs | `GET /v1/catalogs/{products,units,usos-cfdi,regimenes,formas-pago}` · `GET /v1/catalogs/nomina/{catalog}` · `GET /v1/catalogs/retenciones/{tipo-servicio,subtipo-servicio,forma-pago-servicio,periodicidad,tipo-pago-retencion,entidad-federativa}` |
 | Webhooks | `GET /v1/webhook_event_types` · `GET/POST /v1/webhook_endpoints` · `GET/PATCH/DELETE /v1/webhook_endpoints/{id}` · `POST /v1/webhook_endpoints/{id}/rotate_secret` · `POST /v1/webhook_endpoints/{id}/test` · `GET /v1/webhook_endpoints/{id}/deliveries` · `GET /v1/webhook_deliveries/{id}` · `POST /v1/webhook_deliveries/{id}/retry` |
 | Balance & billing | `GET /v1/balance` · `POST /v1/billing/checkout_sessions` · `POST /v1/billing/portal_sessions` · `GET /v1/billing/usage` · `GET /v1/billing/transactions` |
@@ -458,9 +670,9 @@ Guide for each endpoint: https://cfdi.express/docs/api (append `/llms.txt` for m
 ## Alternative for AI agents: MCP
 
 Instead of raw REST, agents can connect to the MCP server at
-`https://api.cfdi.express/mcp` (sandbox: `/mcp/test`): 26 tools covering
+`https://api.cfdi.express/mcp` (sandbox: `/mcp/test`): 36 tools covering
 invoices, credit notes, REPs, nómina, retenciones, cancellations, queries,
-catalogs and balance, plus report prompts (`cierre_de_mes`,
+issuers and branches, catalogs and balance, plus report prompts (`cierre_de_mes`,
 `cuentas_por_cobrar`). Auth via API key or OAuth 2.1; each OAuth connection
 is bound to one workspace. Guide: https://cfdi.express/docs/api/mcp
 
@@ -471,3 +683,14 @@ Apps (Claude, ChatGPT), render the watermarked document in the chat with
 stamps with the preview's `idempotency_key`; when the user approves in the
 chat instead, call `create_*` with the same arguments plus that key, so the
 document is stamped once.
+
+Branches: `list_branches`, `get_branch`, `create_branch`, `update_branch` and
+`delete_branch`, plus `branch` on the `create_*` / `preview_*` tools of
+invoices, credit notes and payments and on `validate_receiver`. Call
+`list_branches` only when the user names a store or place of issue; otherwise
+omit `branch`. A CSD is never uploaded through MCP, neither the issuer's nor a
+branch's: use the REST API or the dashboard. The Meta Muse connector has no
+branch or nómina tools.
+
+`create_nomina` and `preview_nomina` take `fecha` with the same rules as the
+REST API.
